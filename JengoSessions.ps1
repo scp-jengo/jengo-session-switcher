@@ -1,6 +1,10 @@
-# Jengo Sessions - lijst van alle Jengo-vensters (Windows Terminal) met indicatoren.
-# Klik een rij = venster naar voren. Knop "Stash" = vraagt die sessie zichzelf te stashen.
-# Indicatoren: A = luistert op agent board (board.py wait), W = pollt WhatsApp, M = pollt meeting.
+# Jengo Sessions - Jengo-venster (Windows Terminal) in drie tabbladen: Wachtrij / Sessies / Verslagen.
+# Sessies: lijst van alle Jengo-vensters. Klik een rij = venster naar voren. Knop "Stash" = vraagt die sessie zichzelf te stashen.
+#   Indicatoren: A = luistert op agent board (board.py wait), W = pollt WhatsApp, M = pollt meeting.
+# Wachtrij: alles wat op Martien wacht, op prioriteit (bron: approvals_queue.py van jengo-agent-board: vault-goedkeuringen + JengoWork-taken in een menselijke poort-lane).
+# Verslagen: sessieverslagen van het agent board (topic reports, zie jengo-agent-board client/report.py).
+# -NoUi laadt alleen de functies (voor tests).
+param([switch]$NoUi)
 Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, UIAutomationClient, UIAutomationTypes, System.Windows.Forms
 Add-Type @"
 using System; using System.Runtime.InteropServices;
@@ -12,6 +16,83 @@ public static class Win32 {
   [DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, int flags, int extra);
 }
 "@
+
+# ---------------- data-functies (ook in de achtergrond-runspaces gebruikt: alleen function-definities hier) ----------------
+$dataFns = {
+  function Get-AgeText($when) {
+    if (-not $when) { return '?' }
+    $m = [int][Math]::Max(0, ([DateTime]::UtcNow - ([DateTime]$when).ToUniversalTime()).TotalMinutes)
+    if ($m -lt 1) { return 'nu' }
+    if ($m -lt 120) { return "$m min" }
+    if ($m -lt 2880) { return "$([int][Math]::Floor($m / 60)) u" }
+    return "$([int][Math]::Floor($m / 1440)) d"
+  }
+
+  # Verslagtekst (formaat van jengo-agent-board client/report.py) -> object. Tolerant voor vrije tekst.
+  function ConvertFrom-Report([string]$text) {
+    $r = [pscustomobject]@{ title = ''; session = ''; ended = ''; reason = ''; tasks = ''; auto = $false
+                            done = @(); waiting = @(); created = @(); prs = @() }
+    $map = @{ 'done' = 'done'; 'waiting for martien' = 'waiting'; 'tasks created' = 'created'; 'prs and deploys' = 'prs' }
+    $cur = $null
+    foreach ($ln in ($text -split "`r?`n")) {
+      $s = $ln.Trim()
+      if ($s.StartsWith('SESSION REPORT:')) { $r.title = $s.Substring(15).Trim() }
+      elseif ($s -match '^Session:\s*(.*?)\s*\|\s*Ended:\s*(.*?)\s*\|\s*Reason:\s*(.*)$') { $r.session = $Matches[1]; $r.ended = $Matches[2]; $r.reason = $Matches[3] }
+      elseif ($s.StartsWith('Tasks:')) { $r.tasks = $s.Substring(6).Trim() }
+      elseif ($s.StartsWith('Note: written automatically')) { $r.auto = $true }
+      elseif ($s.StartsWith('## ')) { $cur = $map[$s.Substring(3).Trim().ToLower()] }
+      elseif ($cur -and $s.StartsWith('- ') -and $s.Substring(2).Trim() -ne '(nothing)') { $r.$cur += $s.Substring(2).Trim() }
+    }
+    return $r
+  }
+
+  function Get-BoardConfig {
+    foreach ($p in @($env:BOARD_CONFIG, (Join-Path $env:USERPROFILE '.jengo-board\config.json'), 'C:\ops\agent-board\config.json')) {
+      if ($p -and (Test-Path $p)) { try { return (Get-Content $p -Raw | ConvertFrom-Json) } catch {} }
+    }
+    return $null
+  }
+
+  # Laatste sessieverslagen van het board. Geeft @{ items = @(...); note = '' }
+  function Get-Reports([int]$limit = 40) {
+    $c = Get-BoardConfig
+    if (-not $c -or -not $c.url) { return @{ items = @(); note = 'Geen board-config (~/.jengo-board/config.json).' } }
+    $key = $c.admin_key
+    if (-not $key) { return @{ items = @(); note = 'Geen admin_key in de board-config: verslagen kunnen niet gelezen worden.' } }
+    try {
+      $u = $c.url.TrimEnd('/') + "/api/messages?topic=reports&newest=true&limit=$limit"
+      $res = Invoke-RestMethod -Uri $u -Headers @{ Authorization = "Bearer $key" } -TimeoutSec 8
+    } catch { return @{ items = @(); note = "Board niet bereikbaar: $($_.Exception.Message)" } }
+    $items = @()
+    foreach ($m in @($res.messages)) {
+      if ($m.type -ne 'report') { continue }
+      $p = ConvertFrom-Report $m.text
+      $items += [pscustomobject]@{ id = $m.id; created = [DateTime]::Parse($m.created, [Globalization.CultureInfo]::InvariantCulture, 'AdjustToUniversal,AssumeUniversal'); sender = $m.sender_name; report = $p }
+    }
+    return @{ items = @($items | Sort-Object id -Descending); note = '' }
+  }
+
+  # Wat wacht op Martien: approvals_queue.py --json (jengo-agent-board). Geeft @{ items; note }
+  function Get-Queue {
+    $cands = @($env:JENGO_APPROVALS_QUEUE, 'F:\projects\jengo-agent-board\client\approvals_queue.py', 'E:\projects\jengo-agent-board\client\approvals_queue.py')
+    $script = $cands | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
+    if (-not $script) { return @{ items = @(); note = 'approvals_queue.py niet gevonden (zet JENGO_APPROVALS_QUEUE).' } }
+    $py = (Get-Command python -ErrorAction SilentlyContinue | Select-Object -First 1).Source
+    if (-not $py) { return @{ items = @(); note = 'python niet gevonden.' } }
+    if (-not $env:JENGOWORK_KEY) {
+      foreach ($kf in @((Join-Path $env:USERPROFILE '.jengo-board\jengowork.key'), (Join-Path $env:USERPROFILE '.prospergenics\jengowork.key'))) {
+        if (Test-Path $kf) { $env:JENGOWORK_KEY = (Get-Content $kf -Raw).Trim(); break }
+      }
+    }
+    try {
+      $env:PYTHONIOENCODING = 'utf-8'
+      $raw = & $py -X utf8 $script --json 2>$null | Out-String
+      $j = $raw | ConvertFrom-Json
+    } catch { return @{ items = @(); note = "Wachtrij niet te lezen: $($_.Exception.Message)" } }
+    return @{ items = @($j.items); note = (@($j.notes) -join '; ') }
+  }
+}
+. $dataFns
 
 $collect = {
   if (-not $global:JC) { $global:JC = @{ title = @{}; path = @{}; stamp = @{} } }
@@ -106,10 +187,12 @@ $collect = {
 }
 
 # ---------------- UI ----------------
+if ($NoUi) { return }
 $brush = { param($h) (New-Object Windows.Media.BrushConverter).ConvertFromString($h) }
 $bg = & $brush '#14171c'; $rowBg = & $brush '#1d222a'; $rowHover = & $brush '#262d38'
 $fg = & $brush '#e6e9ef'; $dim = & $brush '#7d8794'; $off = & $brush '#2c333d'
 $cA = & $brush '#3fb950'; $cW = & $brush '#25d366'; $cM = & $brush '#58a6ff'; $cBusy = & $brush '#f0b429'; $cIdle = & $brush '#8b949e'
+$cHigh = & $brush '#f85149'; $cMed = & $brush '#f0b429'; $cLow = & $brush '#8b949e'; $cLink = & $brush '#58a6ff'
 
 $win = New-Object Windows.Window
 $win.Title = 'Jengo sessies'; $win.Width = 520; $win.Height = 560; $win.Background = $bg
@@ -120,18 +203,68 @@ $dock = New-Object Windows.Controls.DockPanel
 $head = New-Object Windows.Controls.DockPanel; $head.Margin = '12,10,12,6'
 [Windows.Controls.DockPanel]::SetDock($head, 'Top')
 $hTitle = New-Object Windows.Controls.TextBlock; $hTitle.Text = 'Jengo sessies'; $hTitle.Foreground = $fg; $hTitle.FontSize = 16; $hTitle.FontWeight = 'SemiBold'
-$legend = New-Object Windows.Controls.TextBlock; $legend.Foreground = $dim; $legend.FontSize = 11; $legend.Margin = '0,3,0,0'
-$legend.Text = 'A = luistert op agent board   W = pollt WhatsApp   M = pollt meeting'
 $cnt = New-Object Windows.Controls.TextBlock; $cnt.Foreground = $dim; $cnt.HorizontalAlignment = 'Right'; $cnt.VerticalAlignment = 'Center'
 [Windows.Controls.DockPanel]::SetDock($cnt, 'Right')
 $head.Children.Add($cnt) | Out-Null; $head.Children.Add($hTitle) | Out-Null
-$sub = New-Object Windows.Controls.StackPanel; $sub.Margin = '12,0,12,6'; [Windows.Controls.DockPanel]::SetDock($sub, 'Top')
-$sub.Children.Add($legend) | Out-Null
-$dock.Children.Add($head) | Out-Null; $dock.Children.Add($sub) | Out-Null
-$scroll = New-Object Windows.Controls.ScrollViewer; $scroll.VerticalScrollBarVisibility = 'Auto'
-$list = New-Object Windows.Controls.StackPanel; $list.Margin = '8,0,8,8'
-$scroll.Content = $list; $dock.Children.Add($scroll) | Out-Null
+$dock.Children.Add($head) | Out-Null
+
+# tabbalk
+$tabBar = New-Object Windows.Controls.StackPanel; $tabBar.Orientation = 'Horizontal'; $tabBar.Margin = '12,0,12,6'
+[Windows.Controls.DockPanel]::SetDock($tabBar, 'Top')
+$dock.Children.Add($tabBar) | Out-Null
+
+# elk tabblad: kop (uitleg/noot) + top3-plek + scrollbare lijst
+$tabs = [ordered]@{}
+function New-Tab($name) {
+  $t = @{}
+  $t.name = $name
+  $t.root = New-Object Windows.Controls.DockPanel
+  $t.note = New-Object Windows.Controls.TextBlock; $t.note.Foreground = $dim; $t.note.FontSize = 11; $t.note.Margin = '14,0,12,6'; $t.note.TextWrapping = 'Wrap'
+  [Windows.Controls.DockPanel]::SetDock($t.note, 'Top')
+  # PLEK VOOR "TOP 3": later vullen met max. 3 kaarten bovenaan het tabblad ($tabs[<naam>].top3.Children.Add(...) en Visibility = 'Visible').
+  $t.top3 = New-Object Windows.Controls.StackPanel; $t.top3.Margin = '8,0,8,4'; $t.top3.Visibility = 'Collapsed'
+  [Windows.Controls.DockPanel]::SetDock($t.top3, 'Top')
+  $t.scroll = New-Object Windows.Controls.ScrollViewer; $t.scroll.VerticalScrollBarVisibility = 'Auto'
+  $t.list = New-Object Windows.Controls.StackPanel; $t.list.Margin = '8,0,8,8'
+  $t.scroll.Content = $t.list
+  $t.root.Children.Add($t.note) | Out-Null; $t.root.Children.Add($t.top3) | Out-Null; $t.root.Children.Add($t.scroll) | Out-Null
+  $t.root.Visibility = 'Collapsed'
+  $t.label = ''; $t.sig = ''
+  $btn = New-Object Windows.Controls.Border; $btn.Padding = '10,5,10,5'; $btn.Margin = '0,0,4,0'; $btn.CornerRadius = 5; $btn.Cursor = 'Hand'
+  $btn.Child = New-Object Windows.Controls.TextBlock; $btn.Child.FontSize = 13; $btn.Child.FontWeight = 'SemiBold'
+  $btn.Tag = $name
+  $t.btn = $btn
+  $btn.Add_MouseLeftButtonUp({ param($s, $e) Select-Tab $s.Tag })
+  $tabBar.Children.Add($btn) | Out-Null
+  $tabs[$name] = $t
+}
+function Set-TabLabel($name, $text) { $tabs[$name].label = $text; $tabs[$name].btn.Child.Text = $text }
+function Select-Tab($name) {
+  $script:activeTab = $name
+  foreach ($k in $tabs.Keys) {
+    $on = ($k -eq $name)
+    $tabs[$k].root.Visibility = $(if ($on) { 'Visible' } else { 'Collapsed' })
+    $tabs[$k].btn.Background = $(if ($on) { $rowHover } else { $rowBg })
+    $tabs[$k].btn.Child.Foreground = $(if ($on) { $fg } else { $dim })
+  }
+  Update-Count
+}
+New-Tab 'Wachtrij'; New-Tab 'Sessies'; New-Tab 'Verslagen'
+foreach ($k in $tabs.Keys) { Set-TabLabel $k $k; $dock.Children.Add($tabs[$k].root) | Out-Null }
 $win.Content = $dock
+$script:activeTab = 'Sessies'
+$script:counts = @{ Wachtrij = 0; Sessies = 0; Verslagen = 0 }
+function Update-Count {
+  $cnt.Text = switch ($script:activeTab) {
+    'Wachtrij' { "$($script:counts.Wachtrij) wachten op jou" }
+    'Verslagen' { "$($script:counts.Verslagen) $(if ($script:counts.Verslagen -eq 1) { 'verslag' } else { 'verslagen' })" }
+    default { "$($script:counts.Sessies) sessies" }
+  }
+}
+
+$tabs['Sessies'].note.Text = 'A = luistert op agent board   W = pollt WhatsApp   M = pollt meeting'
+$tabs['Wachtrij'].note.Text = 'laden...'
+$tabs['Verslagen'].note.Text = 'laden...'
 
 function Focus-Window([int64]$h) {
   $p = [IntPtr]$h
@@ -161,12 +294,16 @@ function Send-Stash($item) {
   if ($old) { try { [Windows.Clipboard]::SetText($old) } catch {} }
 }
 
-$script:lastSig = ''
-function Render($items) {
+# ---- tabblad Sessies
+function Render-Sessions($items) {
+  $t = $tabs['Sessies']
+  $script:counts.Sessies = @($items).Count
   $sig = ($items | ForEach-Object { "$($_.sid)|$($_.title)|$($_.status)|$($_.hwnd)|$($_.agents)|$($_.wa)|$($_.meet)" }) -join ';'
-  $cnt.Text = "$(@($items).Count) sessies"
-  if ($sig -eq $script:lastSig) { return }
-  $script:lastSig = $sig
+  Set-TabLabel 'Sessies' 'Sessies'
+  Update-Count
+  if ($sig -eq $t.sig) { return }
+  $t.sig = $sig
+  $list = $t.list
   $list.Children.Clear()
   foreach ($it in $items) {
     $row = New-Object Windows.Controls.Border; $row.Background = $rowBg; $row.CornerRadius = 6; $row.Margin = '0,3,0,3'; $row.Padding = '10,8,8,8'
@@ -198,22 +335,144 @@ function Render($items) {
   }
 }
 
-# collectie op achtergrond-runspace zodat de UI niet hapert
-$rs = [runspacefactory]::CreateRunspace(); $rs.ApartmentState = 'STA'; $rs.Open()
-$script:job = $null
-function Start-Collect {
-  $ps = [powershell]::Create(); $ps.Runspace = $rs; $null = $ps.AddScript($collect.ToString())
-  $script:job = @{ ps = $ps; h = $ps.BeginInvoke() }
+# tekst met klikbare links ([tekst](url) en kale https-urls)
+function Add-LinkedText($tb, [string]$text) {
+  $rx = '\[([^\]]+)\]\((https?://[^)\s]+)\)|(https?://[^\s)]+)'
+  $pos = 0
+  foreach ($m in [regex]::Matches($text, $rx)) {
+    if ($m.Index -gt $pos) { $tb.Inlines.Add((New-Object Windows.Documents.Run($text.Substring($pos, $m.Index - $pos)))) }
+    $url = $(if ($m.Groups[2].Success) { $m.Groups[2].Value } else { $m.Groups[3].Value })
+    $label = $(if ($m.Groups[1].Success) { $m.Groups[1].Value } else { $m.Groups[3].Value })
+    $h = New-Object Windows.Documents.Hyperlink((New-Object Windows.Documents.Run($label)))
+    $h.Foreground = $cLink; $h.ToolTip = $url; $h.Tag = $url
+    $h.Add_Click({ param($s, $e) try { Start-Process $s.Tag } catch {} })
+    $tb.Inlines.Add($h)
+    $pos = $m.Index + $m.Length
+  }
+  if ($pos -lt $text.Length) { $tb.Inlines.Add((New-Object Windows.Documents.Run($text.Substring($pos)))) }
+}
+
+# ---- tabblad Wachtrij
+function Render-Queue($res) {
+  $t = $tabs['Wachtrij']
+  $items = @($res.items)
+  $script:counts.Wachtrij = $items.Count
+  Set-TabLabel 'Wachtrij' $(if ($items.Count) { "Wachtrij ($($items.Count))" } else { 'Wachtrij' })
+  Update-Count
+  $t.note.Text = $(if ($res.note) { "Hoogste risico en langst wachtend eerst. Let op: $($res.note)" } else { 'Hoogste risico en langst wachtend eerst. Klik op een rij om het te beslissen.' })
+  $sig = ($items | ForEach-Object { "$($_.source)|$($_.id)|$($_.risk)|$($_.age_min)" }) -join ';'
+  if ($sig -eq $t.sig) { return }
+  $t.sig = $sig
+  $t.list.Children.Clear()
+  if (-not $items.Count) {
+    $e = New-Object Windows.Controls.TextBlock; $e.Text = 'Niets wacht op jou.'; $e.Foreground = $dim; $e.Margin = '10,10,10,10'
+    $t.list.Children.Add($e) | Out-Null
+    return
+  }
+  foreach ($it in $items) {
+    $row = New-Object Windows.Controls.Border; $row.Background = $rowBg; $row.CornerRadius = 6; $row.Margin = '0,3,0,3'; $row.Padding = '10,8,8,8'; $row.Cursor = 'Hand'
+    $g = New-Object Windows.Controls.Grid
+    foreach ($w in @('Auto', '*', 'Auto')) { $cd = New-Object Windows.Controls.ColumnDefinition; $cd.Width = $w; $g.ColumnDefinitions.Add($cd) }
+    $chip = New-Object Windows.Controls.Border; $chip.CornerRadius = 4; $chip.Padding = '6,1,6,1'; $chip.Margin = '0,0,10,0'; $chip.VerticalAlignment = 'Center'
+    $chip.Background = $(switch ($it.risk) { 'HIGH' { $cHigh } 'MEDIUM' { $cMed } default { $cLow } })
+    $ct = New-Object Windows.Controls.TextBlock; $ct.Text = [string]$it.risk; $ct.FontSize = 10; $ct.FontWeight = 'Bold'; $ct.Foreground = & $brush '#0b0e12'
+    $chip.Child = $ct
+    $sp = New-Object Windows.Controls.StackPanel; $sp.VerticalAlignment = 'Center'
+    $n = New-Object Windows.Controls.TextBlock; $n.Text = [string]$it.what; $n.Foreground = $fg; $n.FontSize = 13; $n.TextWrapping = 'Wrap'
+    $s2 = New-Object Windows.Controls.TextBlock; $s2.Foreground = $dim; $s2.FontSize = 11; $s2.TextWrapping = 'Wrap'
+    $s2.Text = "$($it.source)#$($it.id)  -  $(if ($it.why) { $it.why } else { 'geen reden opgegeven' })  -  $($it.who)"
+    $sp.Children.Add($n) | Out-Null; $sp.Children.Add($s2) | Out-Null
+    $age = New-Object Windows.Controls.TextBlock; $age.Foreground = $dim; $age.FontSize = 11; $age.VerticalAlignment = 'Center'; $age.Margin = '8,0,0,0'
+    $age.Text = $(if ($null -ne $it.age_min) { "wacht " + $(if ($it.age_min -lt 120) { "$($it.age_min) min" } else { "$([int][Math]::Floor($it.age_min / 60)) u" }) } else { '' })
+    [Windows.Controls.Grid]::SetColumn($sp, 1); [Windows.Controls.Grid]::SetColumn($age, 2)
+    $g.Children.Add($chip) | Out-Null; $g.Children.Add($sp) | Out-Null; $g.Children.Add($age) | Out-Null
+    $row.Child = $g; $row.Tag = $it.link
+    $row.Add_MouseEnter({ param($s, $e) $s.Background = $rowHover }); $row.Add_MouseLeave({ param($s, $e) $s.Background = $rowBg })
+    $row.Add_MouseLeftButtonUp({ param($s, $e) if ($s.Tag) { try { Start-Process $s.Tag } catch {} } })
+    $t.list.Children.Add($row) | Out-Null
+  }
+}
+
+# ---- tabblad Verslagen
+$script:openReports = @{}
+function Render-Reports($res) {
+  $t = $tabs['Verslagen']
+  $items = @($res.items)
+  $script:counts.Verslagen = $items.Count
+  Update-Count
+  $t.note.Text = $(if ($res.note) { $res.note } else { 'Sessieverslagen van het agent board, nieuwste eerst. Klik een verslag om het te openen.' })
+  $sig = ($items | ForEach-Object { "$($_.id)" }) -join ';'
+  if ($sig -eq $t.sig) { return }
+  $t.sig = $sig
+  $t.list.Children.Clear()
+  if (-not $items.Count) {
+    $e = New-Object Windows.Controls.TextBlock; $e.Text = $(if ($res.note) { '' } else { 'Nog geen verslagen.' }); $e.Foreground = $dim; $e.Margin = '10,10,10,10'
+    $t.list.Children.Add($e) | Out-Null
+    return
+  }
+  foreach ($it in $items) {
+    $r = $it.report
+    $card = New-Object Windows.Controls.Border; $card.Background = $rowBg; $card.CornerRadius = 6; $card.Margin = '0,3,0,3'; $card.Padding = '10,8,10,8'; $card.Cursor = 'Hand'
+    $col = New-Object Windows.Controls.StackPanel
+    $title = New-Object Windows.Controls.TextBlock; $title.Foreground = $fg; $title.FontSize = 13.5; $title.TextWrapping = 'Wrap'
+    $title.Text = $(if ($r.title) { $r.title } else { '(zonder titel)' })
+    $meta = New-Object Windows.Controls.TextBlock; $meta.Foreground = $dim; $meta.FontSize = 11; $meta.TextWrapping = 'Wrap'
+    $nWait = @($r.waiting).Count
+    $meta.Text = "$(Get-AgeText $it.created) geleden  -  $($it.sender)" + $(if ($r.auto) { '  -  automatisch' } else { '' }) + $(if ($nWait) { "  -  $nWait wacht op jou" } else { '' })
+    $col.Children.Add($title) | Out-Null; $col.Children.Add($meta) | Out-Null
+    $detail = New-Object Windows.Controls.StackPanel; $detail.Margin = '0,6,0,0'
+    $detail.Visibility = $(if ($script:openReports[$it.id]) { 'Visible' } else { 'Collapsed' })
+    foreach ($sec in @(@('Gedaan', $r.done), @('Wacht op Martien', $r.waiting), @('Taken aangemaakt', $r.created), @('PRs en deploys', $r.prs))) {
+      $h = New-Object Windows.Controls.TextBlock; $h.Text = $sec[0]; $h.Foreground = $fg; $h.FontWeight = 'SemiBold'; $h.FontSize = 12; $h.Margin = '0,6,0,2'
+      $detail.Children.Add($h) | Out-Null
+      $lines = @($sec[1])
+      if (-not $lines.Count) { $z = New-Object Windows.Controls.TextBlock; $z.Text = '-'; $z.Foreground = $dim; $z.FontSize = 12; $detail.Children.Add($z) | Out-Null }
+      foreach ($l in $lines) {
+        $tb = New-Object Windows.Controls.TextBlock; $tb.Foreground = $dim; $tb.FontSize = 12; $tb.TextWrapping = 'Wrap'; $tb.Margin = '8,0,0,1'
+        $tb.Inlines.Add((New-Object Windows.Documents.Run('- ')))
+        Add-LinkedText $tb $l
+        $detail.Children.Add($tb) | Out-Null
+      }
+    }
+    if ($r.session) { $sx = New-Object Windows.Controls.TextBlock; $sx.Text = "Sessie: $($r.session)  -  $($r.ended)"; $sx.Foreground = $dim; $sx.FontSize = 10.5; $sx.Margin = '0,8,0,0'; $detail.Children.Add($sx) | Out-Null }
+    $col.Children.Add($detail) | Out-Null
+    $card.Child = $col; $card.Tag = @{ detail = $detail; id = $it.id }
+    $card.Add_MouseEnter({ param($s, $e) $s.Background = $rowHover }); $card.Add_MouseLeave({ param($s, $e) $s.Background = $rowBg })
+    $card.Add_MouseLeftButtonUp({ param($s, $e)
+      if ($e.OriginalSource -is [Windows.Documents.Run] -and $e.OriginalSource.Parent -is [Windows.Documents.Hyperlink]) { return }
+      $d = $s.Tag.detail; $open = ($d.Visibility -ne 'Visible')
+      $d.Visibility = $(if ($open) { 'Visible' } else { 'Collapsed' }); $script:openReports[$s.Tag.id] = $open })
+    $t.list.Children.Add($card) | Out-Null
+  }
+}
+
+# ---- achtergrond-jobs: elk eigen runspace, zodat de UI niet hapert (sessies elke 2 s, verslagen 30 s, wachtrij 60 s)
+function New-Job($name, [string]$body, [int]$every, $render) {
+  $rs = [runspacefactory]::CreateRunspace(); $rs.ApartmentState = 'STA'; $rs.Open()
+  return @{ name = $name; rs = $rs; body = $body; every = $every; render = $render; ps = $null; h = $null; last = [DateTime]::MinValue }
+}
+$jobs = @(
+  (New-Job 'sessies' ($collect.ToString()) 2 { param($r) Render-Sessions @($r) }),
+  (New-Job 'wachtrij' 'Get-Queue' 60 { param($r) Render-Queue (@($r)[0]) }),
+  (New-Job 'verslagen' 'Get-Reports' 30 { param($r) Render-Reports (@($r)[0]) })
+)
+function Tick-Jobs {
+  foreach ($j in $jobs) {
+    if ($j.h -and $j.h.IsCompleted) {
+      try { $res = $j.ps.EndInvoke($j.h); & $j.render @($res) } catch {}
+      $j.ps.Dispose(); $j.ps = $null; $j.h = $null
+    }
+    if (-not $j.h -and (([DateTime]::UtcNow - $j.last).TotalSeconds -ge $j.every)) {
+      $j.last = [DateTime]::UtcNow
+      $j.ps = [powershell]::Create(); $j.ps.Runspace = $j.rs
+      $null = $j.ps.AddScript($dataFns.ToString() + "`n" + $j.body)
+      $j.h = $j.ps.BeginInvoke()
+    }
+  }
 }
 $timer = New-Object Windows.Threading.DispatcherTimer; $timer.Interval = [TimeSpan]::FromSeconds(2)
-$timer.Add_Tick({
-  if ($script:job -and $script:job.h.IsCompleted) {
-    try { $res = $script:job.ps.EndInvoke($script:job.h); Render @($res) } catch {}
-    $script:job.ps.Dispose(); $script:job = $null
-  }
-  if (-not $script:job) { Start-Collect }
-})
-$win.Add_Closed({ $timer.Stop(); try { $rs.Close() } catch {} })
-$cnt.Text = 'laden...'
-Start-Collect; $timer.Start()
+$timer.Add_Tick({ Tick-Jobs })
+$win.Add_Closed({ $timer.Stop(); foreach ($j in $jobs) { try { $j.rs.Close() } catch {} } })
+Select-Tab 'Sessies'
+Tick-Jobs; $timer.Start()
 $win.ShowDialog() | Out-Null
