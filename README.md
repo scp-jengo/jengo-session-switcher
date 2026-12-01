@@ -1,6 +1,6 @@
 # Jengo Sessions
 
-A small Windows app (PowerShell + WPF, no build step) that lists all your Claude Code sessions running in Windows Terminal windows.
+A small Windows app (PowerShell + WPF, no build step) with three tabs: **Wachtrij** (what waits for you), **Sessies** (all your Claude Code sessions in Windows Terminal windows) and **Verslagen** (session reports).
 
 - One row per session, named like its tab title. Click a row to bring that window to the front.
 - Indicators per row: **A** listens on the agent board (`board.py wait`), **W** polls WhatsApp (`wa_team_poll`), **M** polls a meeting (`meeting_poll`).
@@ -18,3 +18,16 @@ The A/W/M detection looks for the Jengo-specific tools named above; adapt the pa
 ## Install (MSI)
 
 Download `JengoSessions-1.0.0.msi` from the [latest release](https://github.com/scp-jengo/jengo-session-switcher/releases/latest) and run it. It installs per user (no admin needed) and adds a **Jengo Sessions** shortcut to the Start menu. Rebuild with `installer\build-msi.ps1 -Version x.y.z` (needs the WiX 5 dotnet tool).
+
+## Tabs
+
+- **Sessies**: the list described above.
+- **Wachtrij**: everything that waits for a human decision, highest risk and longest waiting first, click a row to open it. Source: `client/approvals_queue.py` of [jengo-agent-board](https://github.com/martiendejong/jengo-agent-board) (vault approvals plus JengoWork tasks in a human-gate lane), run with `--json` every 60 s. It looks for the script at `$env:JENGO_APPROVALS_QUEUE`, then `F:\projects\jengo-agent-board\clientpprovals_queue.py`. For the JengoWork part put a `tm_` key in `$env:JENGOWORK_KEY` or in `~/.jengo-board/jengowork.key`.
+- **Verslagen**: the session reports (topic `reports`) of the agent board, newest first, click to open; refreshed every 30 s. Needs the board config (`~/.jengo-board/config.json`, with `admin_key`). Format: `client/report.py` in jengo-agent-board.
+- Each tab has a reserved, hidden "Top 3" panel (`$tabs['<name>'].top3`) for the top 3 view that comes later.
+
+## Tests
+
+    powershell -NoProfile -ExecutionPolicy Bypass -File tests\Test-Data.ps1
+
+Covers the report parser, ages, and reading reports and the queue against fake local sources. `JengoSessions.ps1 -NoUi` loads only the functions.
