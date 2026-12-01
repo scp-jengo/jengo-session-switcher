@@ -2,6 +2,7 @@
 # Sessies: lijst van alle Jengo-vensters. Klik een rij = venster naar voren. Knop "Stash" = vraagt die sessie zichzelf te stashen.
 #   Indicatoren: A = luistert op agent board (board.py wait), W = pollt WhatsApp, M = pollt meeting.
 # Wachtrij: alles wat op Martien wacht, op prioriteit (bron: approvals_queue.py van jengo-agent-board: vault-goedkeuringen + JengoWork-taken in een menselijke poort-lane).
+# Top 3 (jw-8821): bovenaan elk tabblad de drie belangrijkste dingen (top3.json van jengo-agent-board client/top3.py); sessies op die onderwerpen staan vastgepind (ster + plek) bovenaan Sessies.
 # Verslagen: sessieverslagen van het agent board (topic reports, zie jengo-agent-board client/report.py).
 # -NoUi laadt alleen de functies (voor tests).
 param([switch]$NoUi)
@@ -70,6 +71,28 @@ $dataFns = {
       $items += [pscustomobject]@{ id = $m.id; created = [DateTime]::Parse($m.created, [Globalization.CultureInfo]::InvariantCulture, 'AdjustToUniversal,AssumeUniversal'); sender = $m.sender_name; report = $p }
     }
     return @{ items = @($items | Sort-Object id -Descending); note = '' }
+  }
+
+  # Constante Top 3 (jw-8821): ~/.jengo-board/top3.json, geschreven door jengo-agent-board client/top3.py (job: elk uur en bij wijziging).
+  function Get-Top3 {
+    $p = $(if ($env:TOP3_JSON) { $env:TOP3_JSON } else { Join-Path $env:USERPROFILE '.jengo-board	op3.json' })
+    if (-not (Test-Path $p)) { return @{ items = @(); note = 'Nog geen Top 3 (jengo-agent-board client/top3.py run).'; sig = '' } }
+    try { $j = Get-Content $p -Raw -Encoding UTF8 | ConvertFrom-Json } catch { return @{ items = @(); note = "Top 3 niet te lezen: $($_.Exception.Message)"; sig = '' } }
+    $age = [DateTime]::UtcNow - ([DateTime]$j.generated).ToUniversalTime()
+    return @{ items = @($j.items | Select-Object -First 3); note = $(if ($age.TotalHours -gt 6) { "Top 3 is $([int]$age.TotalHours) u oud: job draait niet?" } else { '' }); sig = [string]$j.signature }
+  }
+
+  # Hoort een sessie bij een top-3-onderwerp? Zelfde regel als top3.py matches(): taaknummer met marker (jw-N, #N, task N).
+  # Geeft de plek (1..3) of 0. Tekst = sessietitel + map.
+  function Get-PinRank($items, [string]$text) {
+    $i = 0
+    foreach ($it in @($items)) {
+      $i++
+      foreach ($k in @($it.keys)) {
+        if ($k -and $text -match ('(?i)(?:jw-|#|task |taak |taken |tasks )' + [regex]::Escape([string]$k) + '(?!\d)')) { return $i }
+      }
+    }
+    return 0
   }
 
   # Wat wacht op Martien: approvals_queue.py --json (jengo-agent-board). Geeft @{ items; note }
@@ -298,7 +321,11 @@ function Send-Stash($item) {
 function Render-Sessions($items) {
   $t = $tabs['Sessies']
   $script:counts.Sessies = @($items).Count
-  $sig = ($items | ForEach-Object { "$($_.sid)|$($_.title)|$($_.status)|$($_.hwnd)|$($_.agents)|$($_.wa)|$($_.meet)" }) -join ';'
+  $script:lastSessions = $items
+  # vastgepind = sessie op een top-3-onderwerp: bovenaan, met plek-nummer
+  $items = @($items | ForEach-Object { $_ | Add-Member -NotePropertyName pin -NotePropertyValue (Get-PinRank $script:top3Items "$($_.title) $($_.cwd)") -Force -PassThru } |
+    Sort-Object @{ e = { if ($_.pin) { $_.pin } else { 99 } } }, title)
+  $sig = ($items | ForEach-Object { "$($_.sid)|$($_.title)|$($_.status)|$($_.hwnd)|$($_.agents)|$($_.wa)|$($_.meet)|$($_.pin)" }) -join ';'
   Set-TabLabel 'Sessies' 'Sessies'
   Update-Count
   if ($sig -eq $t.sig) { return }
@@ -313,7 +340,7 @@ function Render-Sessions($items) {
     $dot = New-Object Windows.Shapes.Ellipse; $dot.Width = 10; $dot.Height = 10; $dot.Margin = '0,0,10,0'; $dot.VerticalAlignment = 'Center'
     $dot.Fill = $(if ($it.status -eq 'busy') { $cBusy } else { $cIdle })
     $sp = New-Object Windows.Controls.StackPanel; $sp.VerticalAlignment = 'Center'
-    $n = New-Object Windows.Controls.TextBlock; $n.Text = $it.title; $n.Foreground = $fg; $n.FontSize = 13.5; $n.TextTrimming = 'CharacterEllipsis'
+    $n = New-Object Windows.Controls.TextBlock; $n.Text = $(if ($it.pin) { [string][char]0x2605 + " $($it.pin)  $($it.title)" } else { $it.title }); $n.Foreground = $(if ($it.pin) { $cMed } else { $fg }); $n.FontSize = 13.5; $n.TextTrimming = 'CharacterEllipsis'
     $leaf = if ($it.cwd) { Split-Path $it.cwd -Leaf } else { '' }
     $s2 = New-Object Windows.Controls.TextBlock; $s2.Foreground = $dim; $s2.FontSize = 11
     $s2.Text = "$leaf  -  $($it.sid.Substring(0,8))  -  $(if ($it.status -eq 'busy') {'bezig'} else {'wacht'})" + $(if (-not $it.hwnd) { '  -  geen venster' } else { '' })
@@ -446,6 +473,41 @@ function Render-Reports($res) {
   }
 }
 
+# ---- Top 3 (jw-8821): gereserveerde plek bovenaan elk tabblad; klik = taak openen. Sessies op die onderwerpen worden vastgepind.
+$script:top3Items = @(); $script:top3Sig = ''; $script:lastSessions = @()
+function Render-Top3($res) {
+  $items = @($res.items)
+  $sig = "$($res.sig)|$($res.note)"
+  if ($sig -eq $script:top3Sig) { return }
+  $script:top3Sig = $sig; $script:top3Items = $items
+  foreach ($k in $tabs.Keys) {
+    $panel = $tabs[$k].top3
+    $panel.Children.Clear()
+    if (-not $items.Count -and -not $res.note) { $panel.Visibility = 'Collapsed'; continue }
+    $panel.Visibility = 'Visible'
+    $h = New-Object Windows.Controls.TextBlock; $h.Text = 'TOP 3'; $h.Foreground = $cMed; $h.FontSize = 11; $h.FontWeight = 'Bold'; $h.Margin = '2,0,0,2'
+    $panel.Children.Add($h) | Out-Null
+    $i = 0
+    foreach ($it in $items) {
+      $i++
+      $card = New-Object Windows.Controls.Border; $card.Background = $rowBg; $card.CornerRadius = 5; $card.Margin = '0,1,0,1'; $card.Padding = '8,4,8,4'
+      $tb = New-Object Windows.Controls.TextBlock; $tb.Foreground = $fg; $tb.FontSize = 12; $tb.TextTrimming = 'CharacterEllipsis'
+      $ref = $(if ($it.link) { "jw-$($it.id)" } else { 'open punt' })
+      $tb.Text = "$i  $ref  $($it.title)"
+      $card.Child = $tb; $card.ToolTip = "score $($it.score) ($((@($it.why)) -join ', '))"
+      if ($it.link) { $card.Cursor = 'Hand'; $card.Tag = $it.link; $card.Add_MouseLeftButtonUp({ param($s, $e) Start-Process $s.Tag }) }
+      $panel.Children.Add($card) | Out-Null
+    }
+    if ($res.note) {
+      $n = New-Object Windows.Controls.TextBlock; $n.Text = $res.note; $n.Foreground = $dim; $n.FontSize = 10.5; $n.Margin = '2,2,0,0'; $n.TextWrapping = 'Wrap'
+      $panel.Children.Add($n) | Out-Null
+    }
+  }
+  # sessies opnieuw tekenen: vastpinnen hangt van de Top 3 af
+  $tabs['Sessies'].sig = ''
+  if ($script:lastSessions.Count) { Render-Sessions $script:lastSessions }
+}
+
 # ---- achtergrond-jobs: elk eigen runspace, zodat de UI niet hapert (sessies elke 2 s, verslagen 30 s, wachtrij 60 s)
 function New-Job($name, [string]$body, [int]$every, $render) {
   $rs = [runspacefactory]::CreateRunspace(); $rs.ApartmentState = 'STA'; $rs.Open()
@@ -454,7 +516,8 @@ function New-Job($name, [string]$body, [int]$every, $render) {
 $jobs = @(
   (New-Job 'sessies' ($collect.ToString()) 2 { param($r) Render-Sessions @($r) }),
   (New-Job 'wachtrij' 'Get-Queue' 60 { param($r) Render-Queue (@($r)[0]) }),
-  (New-Job 'verslagen' 'Get-Reports' 30 { param($r) Render-Reports (@($r)[0]) })
+  (New-Job 'verslagen' 'Get-Reports' 30 { param($r) Render-Reports (@($r)[0]) }),
+  (New-Job 'top3' 'Get-Top3' 30 { param($r) Render-Top3 (@($r)[0]) })
 )
 function Tick-Jobs {
   foreach ($j in $jobs) {

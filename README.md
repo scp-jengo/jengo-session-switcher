@@ -31,3 +31,5 @@ Download `JengoSessions-1.0.0.msi` from the [latest release](https://github.com/
     powershell -NoProfile -ExecutionPolicy Bypass -File tests\Test-Data.ps1
 
 Covers the report parser, ages, and reading reports and the queue against fake local sources. `JengoSessions.ps1 -NoUi` loads only the functions.
+
+Top 3 (jw-8821): the reserved panel at the top of every tab shows the constant Top 3 from `~/.jengo-board/top3.json` (written by jengo-agent-board `client/top3.py`); sessions whose title or folder names a top-3 task (jw-N, #N) are pinned to the top of Sessies with a star and their place.
