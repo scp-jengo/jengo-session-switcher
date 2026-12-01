@@ -71,4 +71,23 @@ $env:JENGO_APPROVALS_QUEUE = Join-Path $tmp 'missing.py'; $saved = $env:JENGO_AP
 Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue
 Remove-Item Env:JENGOWORK_KEY, Env:JENGO_APPROVALS_QUEUE -ErrorAction SilentlyContinue
 
+# --- Top 3 (jw-8821): Get-Top3 en Get-PinRank
+$t3 = Join-Path $env:TEMP ("top3-" + [Guid]::NewGuid().ToString('N') + '.json')
+$env:TOP3_JSON = $t3
+Assert ((Get-Top3).note -like 'Nog geen Top 3*') 'Get-Top3: missing file gives a note'
+@{ generated = [DateTime]::UtcNow.ToString('o'); signature = 'abc'; items = @(
+  @{ kind = 'task'; id = '8821'; title = 'Top 3'; score = 60; why = @('value'); link = 'https://tasks.prospergenics.com/task/8821'; keys = @('8821') },
+  @{ kind = 'loop'; id = 'loop:1'; title = 'x'; score = 40; why = @(); link = $null; keys = @() },
+  @{ kind = 'task'; id = '8500'; title = 'y'; score = 39; why = @(); link = 'https://tasks.prospergenics.com/task/8500'; keys = @('8500') },
+  @{ kind = 'task'; id = '9999'; title = 'z'; score = 1; why = @(); link = 'https://tasks.prospergenics.com/task/9999'; keys = @('9999') }) } | ConvertTo-Json -Depth 6 | Set-Content $t3 -Encoding UTF8
+$r3 = Get-Top3
+Assert (@($r3.items).Count -eq 3 -and $r3.items[0].id -eq '8821' -and $r3.sig -eq 'abc' -and -not $r3.note) 'Get-Top3: reads max 3 items and the signature'
+Assert ((Get-PinRank $r3.items 'sessie jw-8821 constante top 3') -eq 1) 'pin: jw-N in the title pins to place 1'
+Assert ((Get-PinRank $r3.items 'fix #8500 in repo') -eq 3) 'pin: #N marker, place 3'
+Assert ((Get-PinRank $r3.items '2026-12-01 build 88210') -eq 0) 'pin: bare numbers and longer numbers do not pin'
+(Get-Content $t3 -Raw | ConvertFrom-Json) | ForEach-Object { $_.generated = [DateTime]::UtcNow.AddHours(-9).ToString('o'); $_ } | ConvertTo-Json -Depth 6 | Set-Content $t3 -Encoding UTF8
+Assert ((Get-Top3).note -like '*oud*') 'Get-Top3: stale file is flagged'
+'not json' | Set-Content $t3; Assert ((Get-Top3).note -like 'Top 3 niet te lezen*') 'Get-Top3: broken file gives a note, no throw'
+Remove-Item $t3 -ErrorAction SilentlyContinue; Remove-Item Env:TOP3_JSON -ErrorAction SilentlyContinue
+
 if ($fail) { Write-Host "$fail test(s) failed"; exit 1 } else { Write-Host 'all passed' }
