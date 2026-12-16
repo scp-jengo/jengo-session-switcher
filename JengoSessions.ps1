@@ -4,6 +4,7 @@
 # Wachtrij: alles wat op Martien wacht, op prioriteit (bron: approvals_queue.py van jengo-agent-board: vault-goedkeuringen + JengoWork-taken in een menselijke poort-lane).
 # Top 3 (jw-8821): bovenaan elk tabblad de drie belangrijkste dingen (top3.json van jengo-agent-board client/top3.py); sessies op die onderwerpen staan vastgepind (ster + plek) bovenaan Sessies.
 # Verslagen: sessieverslagen van het agent board (topic reports, zie jengo-agent-board client/report.py).
+# Sessie-scores: elke sessie krijgt waarde/urgentie/inspanning; de prioriteit (zoals in JengoWork) bepaalt de volgorde binnen Sessies; klik op het getal voor de details.
 # -NoUi laadt alleen de functies (voor tests).
 param([switch]$NoUi)
 Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, UIAutomationClient, UIAutomationTypes, System.Windows.Forms
@@ -71,6 +72,35 @@ $dataFns = {
       $items += [pscustomobject]@{ id = $m.id; created = [DateTime]::Parse($m.created, [Globalization.CultureInfo]::InvariantCulture, 'AdjustToUniversal,AssumeUniversal'); sender = $m.sender_name; report = $p }
     }
     return @{ items = @($items | Sort-Object id -Descending); note = '' }
+  }
+
+  # Sessie-scores (zelfde model als JengoWork): Value, Urgency, Effort (Fibonacci). Prioriteit = Value x Urgency / Effort^2,
+  # nooit opgeslagen maar afgeleid; 0/leeg zolang een van de drie ontbreekt. Opslag: ~/.jengo-board/session-scores.json (per sessie-id).
+  function Get-ScoresPath { if ($env:SESSION_SCORES_JSON) { return $env:SESSION_SCORES_JSON } else { return (Join-Path (Join-Path $env:USERPROFILE '.jengo-board') 'session-scores.json') } }
+  function Get-PriorityScore($v, $u, $e) {
+    if ($v -and $u -and $e -and ([double]$e) -gt 0) { return [math]::Round(([double]$v * [double]$u) / ([double]$e * [double]$e), 2) }
+    return 0
+  }
+  function Get-SessionScores {
+    $p = Get-ScoresPath; $h = @{}
+    if (-not (Test-Path $p)) { return $h }
+    try { $j = Get-Content $p -Raw -Encoding UTF8 | ConvertFrom-Json } catch { return $h }
+    foreach ($prop in $j.PSObject.Properties) {
+      $x = $prop.Value
+      $h[$prop.Name] = @{ value = $x.value; urgency = $x.urgency; effort = $x.effort }
+    }
+    return $h
+  }
+  # alle drie leeg = score wissen
+  function Set-SessionScore([string]$sid, $v, $u, $e) {
+    $all = Get-SessionScores
+    if ($v -or $u -or $e) { $all[$sid] = @{ value = $v; urgency = $u; effort = $e } } else { $all.Remove($sid) }
+    $p = Get-ScoresPath; $dir = Split-Path $p -Parent
+    if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+    $o = [ordered]@{}; foreach ($k in ($all.Keys | Sort-Object)) { $o[$k] = $all[$k] }
+    $tmp = "$p.tmp"
+    [IO.File]::WriteAllText($tmp, ($o | ConvertTo-Json -Depth 4), (New-Object Text.UTF8Encoding($false)))
+    Move-Item $tmp $p -Force
   }
 
   # Constante Top 3 (jw-8821): ~/.jengo-board/top3.json, geschreven door jengo-agent-board client/top3.py (job: elk uur en bij wijziging).
@@ -285,7 +315,7 @@ function Update-Count {
   }
 }
 
-$tabs['Sessies'].note.Text = 'A = luistert op agent board   W = pollt WhatsApp   M = pollt meeting'
+$tabs['Sessies'].note.Text = 'A = luistert op agent board   W = pollt WhatsApp   M = pollt meeting   Getal = prioriteit (waarde x urgentie / inspanning^2), klik voor de drie scores'
 $tabs['Wachtrij'].note.Text = 'laden...'
 $tabs['Verslagen'].note.Text = 'laden...'
 
@@ -302,6 +332,66 @@ function New-Badge($letter, $on, $color) {
   $t.HorizontalAlignment = 'Center'; $t.VerticalAlignment = 'Center'
   if ($on) { $b.Background = $color; $t.Foreground = & $brush '#0b0e12' } else { $b.Background = $off; $t.Foreground = & $brush '#4a535f' }
   $b.Child = $t; return $b
+}
+
+# prioriteitskleur: logaritmisch rood (laag) -> geel -> groen (hoog), net als scoreColor in JengoWork (bereik 0.1 .. 100)
+function Get-ScoreBrush([double]$score) {
+  $t = ([math]::Log([math]::Max(0.1, [math]::Min(100, $score))) - [math]::Log(0.1)) / ([math]::Log(100) - [math]::Log(0.1))
+  if ($t -lt 0.5) { $r = 240; $g = [int](80 + 160 * ($t / 0.5)) } else { $r = [int](240 - 170 * (($t - 0.5) / 0.5)); $g = 200 }
+  return (& $brush ('#{0:x2}{1:x2}3a' -f $r, $g))
+}
+
+$fib = @(1, 2, 3, 5, 8, 13, 21)
+function Get-DlgValue([string]$k) { $x = $script:dlg.boxes[$k].SelectedItem; if ($x -and $x -ne '-') { return [int]$x } else { return $null } }
+function Update-ScoreDialog {
+  $sc = Get-PriorityScore (Get-DlgValue 'value') (Get-DlgValue 'urgency') (Get-DlgValue 'effort')
+  $script:dlg.res.Text = $(if ($sc -gt 0) { "Prioriteit: $sc" } else { 'Prioriteit: nog niet gescoord (vul alle drie in)' })
+}
+# klik op de prioriteitsscore: toon/wijzig de drie deelscores (Waarde, Urgentie, Inspanning); prioriteit rekent live mee
+function Show-ScoreDialog($item) {
+  $cur = (Get-SessionScores)[$item.sid]
+  $d = New-Object Windows.Window
+  $d.Title = 'Score: ' + $item.title; $d.Width = 360; $d.SizeToContent = 'Height'; $d.Background = $bg; $d.FontFamily = 'Segoe UI'
+  $d.Topmost = $true; $d.Owner = $win; $d.WindowStartupLocation = 'CenterOwner'; $d.ResizeMode = 'NoResize'
+  $sp = New-Object Windows.Controls.StackPanel; $sp.Margin = '16,14,16,14'
+  $h = New-Object Windows.Controls.TextBlock; $h.Text = $item.title; $h.Foreground = $fg; $h.FontSize = 14; $h.FontWeight = 'SemiBold'; $h.TextWrapping = 'Wrap'; $h.Margin = '0,0,0,10'
+  $sp.Children.Add($h) | Out-Null
+  $boxes = @{}
+  foreach ($def in @(@('value', 'Waarde (value)', 'Hoeveel levert dit op?'), @('urgency', 'Urgentie (urgency)', 'Hoe snel moet het?'), @('effort', 'Inspanning (effort)', 'Hoeveel werk is het?'))) {
+    $g = New-Object Windows.Controls.Grid; $g.Margin = '0,3,0,3'
+    foreach ($w in @('*', '70')) { $cd = New-Object Windows.Controls.ColumnDefinition; $cd.Width = $w; $g.ColumnDefinitions.Add($cd) }
+    $lp = New-Object Windows.Controls.StackPanel
+    $l1 = New-Object Windows.Controls.TextBlock; $l1.Text = $def[1]; $l1.Foreground = $fg; $l1.FontSize = 13
+    $l2 = New-Object Windows.Controls.TextBlock; $l2.Text = $def[2]; $l2.Foreground = $dim; $l2.FontSize = 11
+    $lp.Children.Add($l1) | Out-Null; $lp.Children.Add($l2) | Out-Null
+    $cb = New-Object Windows.Controls.ComboBox; $cb.VerticalAlignment = 'Center'
+    $cb.Items.Add('-') | Out-Null; foreach ($f in $fib) { $cb.Items.Add([string]$f) | Out-Null }
+    $cv = if ($cur) { $cur[$def[0]] } else { $null }
+    $cb.SelectedItem = $(if ($cv) { [string]$cv } else { '-' })
+    [Windows.Controls.Grid]::SetColumn($cb, 1)
+    $g.Children.Add($lp) | Out-Null; $g.Children.Add($cb) | Out-Null
+    $sp.Children.Add($g) | Out-Null
+    $boxes[$def[0]] = $cb
+  }
+  $res = New-Object Windows.Controls.TextBlock; $res.Foreground = $fg; $res.FontSize = 13; $res.Margin = '0,10,0,0'
+  $frm = New-Object Windows.Controls.TextBlock; $frm.Foreground = $dim; $frm.FontSize = 11; $frm.Text = 'Prioriteit = Waarde x Urgentie / Inspanning^2 (zoals in JengoWork)'; $frm.TextWrapping = 'Wrap'
+  $script:dlg = @{ item = $item; boxes = $boxes; res = $res; win = $d }
+  foreach ($cb in $boxes.Values) { $cb.Add_SelectionChanged({ Update-ScoreDialog }) }
+  Update-ScoreDialog
+  $sp.Children.Add($res) | Out-Null; $sp.Children.Add($frm) | Out-Null
+  $bp = New-Object Windows.Controls.StackPanel; $bp.Orientation = 'Horizontal'; $bp.HorizontalAlignment = 'Right'; $bp.Margin = '0,12,0,0'
+  $ok = New-Object Windows.Controls.Button; $ok.Content = 'Opslaan'; $ok.Padding = '14,4,14,4'; $ok.Margin = '0,0,6,0'; $ok.IsDefault = $true
+  $cn = New-Object Windows.Controls.Button; $cn.Content = 'Annuleren'; $cn.Padding = '14,4,14,4'; $cn.IsCancel = $true
+  $ok.Add_Click({
+    $x = $script:dlg
+    Set-SessionScore $x.item.sid (Get-DlgValue 'value') (Get-DlgValue 'urgency') (Get-DlgValue 'effort')
+    $tabs['Sessies'].sig = ''
+    if ($script:lastSessions.Count) { Render-Sessions $script:lastSessions }
+    $x.win.Close()
+  })
+  $bp.Children.Add($ok) | Out-Null; $bp.Children.Add($cn) | Out-Null; $sp.Children.Add($bp) | Out-Null
+  $d.Content = $sp
+  $d.ShowDialog() | Out-Null
 }
 
 $stashPrompt = 'Stash deze sessie nu: sla met de stash MCP (stash_save) een handoff op met waar je mee bezig bent, de stand van zaken, wat nog openstaat en hoe iemand verder kan. Meld daarna de stash-id.'
@@ -323,9 +413,15 @@ function Render-Sessions($items) {
   $script:counts.Sessies = @($items).Count
   $script:lastSessions = $items
   # vastgepind = sessie op een top-3-onderwerp: bovenaan, met plek-nummer
-  $items = @($items | ForEach-Object { $_ | Add-Member -NotePropertyName pin -NotePropertyValue (Get-PinRank $script:top3Items "$($_.title) $($_.cwd)") -Force -PassThru } |
-    Sort-Object @{ e = { if ($_.pin) { $_.pin } else { 99 } } }, title)
-  $sig = ($items | ForEach-Object { "$($_.sid)|$($_.title)|$($_.status)|$($_.hwnd)|$($_.agents)|$($_.wa)|$($_.meet)|$($_.pin)" }) -join ';'
+  $scores = Get-SessionScores
+  $items = @($items | ForEach-Object {
+      $sc = $scores[$_.sid]
+      $pv = $(if ($sc) { Get-PriorityScore $sc.value $sc.urgency $sc.effort } else { 0 })
+      $_ | Add-Member -NotePropertyName pin -NotePropertyValue (Get-PinRank $script:top3Items "$($_.title) $($_.cwd)") -Force -PassThru |
+        Add-Member -NotePropertyName prio -NotePropertyValue $pv -Force -PassThru |
+        Add-Member -NotePropertyName sc -NotePropertyValue $sc -Force -PassThru } |
+    Sort-Object @{ e = { if ($_.pin) { $_.pin } else { 99 } } }, @{ e = { $_.prio }; Descending = $true }, title)
+  $sig = ($items | ForEach-Object { "$($_.sid)|$($_.title)|$($_.status)|$($_.hwnd)|$($_.agents)|$($_.wa)|$($_.meet)|$($_.pin)|$($_.prio)|$($_.sc.value)/$($_.sc.urgency)/$($_.sc.effort)" }) -join ';'
   Set-TabLabel 'Sessies' 'Sessies'
   Update-Count
   if ($sig -eq $t.sig) { return }
@@ -336,7 +432,7 @@ function Render-Sessions($items) {
     $row = New-Object Windows.Controls.Border; $row.Background = $rowBg; $row.CornerRadius = 6; $row.Margin = '0,3,0,3'; $row.Padding = '10,8,8,8'
     $row.Cursor = $(if ($it.hwnd) { 'Hand' } else { 'Arrow' }); $row.Opacity = $(if ($it.hwnd) { 1.0 } else { 0.55 })
     $g = New-Object Windows.Controls.Grid
-    foreach ($w in @('Auto', '*', 'Auto', 'Auto')) { $cd = New-Object Windows.Controls.ColumnDefinition; $cd.Width = $w; $g.ColumnDefinitions.Add($cd) }
+    foreach ($w in @('Auto', '*', 'Auto', 'Auto', 'Auto')) { $cd = New-Object Windows.Controls.ColumnDefinition; $cd.Width = $w; $g.ColumnDefinitions.Add($cd) }
     $dot = New-Object Windows.Shapes.Ellipse; $dot.Width = 10; $dot.Height = 10; $dot.Margin = '0,0,10,0'; $dot.VerticalAlignment = 'Center'
     $dot.Fill = $(if ($it.status -eq 'busy') { $cBusy } else { $cIdle })
     $sp = New-Object Windows.Controls.StackPanel; $sp.VerticalAlignment = 'Center'
@@ -353,8 +449,20 @@ function Render-Sessions($items) {
     $btn.IsEnabled = [bool]$it.hwnd; $btn.ToolTip = 'Vraag deze sessie zichzelf te stashen'
     $btn.Tag = $it
     $btn.Add_Click({ param($s, $e) $e.Handled = $true; Send-Stash $s.Tag })
-    [Windows.Controls.Grid]::SetColumn($sp, 1); [Windows.Controls.Grid]::SetColumn($bp, 2); [Windows.Controls.Grid]::SetColumn($btn, 3)
-    $g.Children.Add($dot) | Out-Null; $g.Children.Add($sp) | Out-Null; $g.Children.Add($bp) | Out-Null; $g.Children.Add($btn) | Out-Null
+    # prioriteitsscore: klikbaar, opent de drie deelscores (leeg = nog niet gescoord)
+    $sb = New-Object Windows.Controls.Border; $sb.Width = 40; $sb.Height = 24; $sb.CornerRadius = 5; $sb.Margin = '8,0,0,0'; $sb.Cursor = 'Hand'; $sb.VerticalAlignment = 'Center'
+    $st = New-Object Windows.Controls.TextBlock; $st.FontSize = 12; $st.FontWeight = 'Bold'; $st.HorizontalAlignment = 'Center'; $st.VerticalAlignment = 'Center'
+    if ($it.prio -gt 0) {
+      $sb.Background = Get-ScoreBrush $it.prio; $st.Foreground = & $brush '#0b0e12'; $st.Text = $(if ($it.prio -lt 10) { '{0:0.##}' -f $it.prio } else { '{0:0.#}' -f $it.prio })
+      $sb.ToolTip = "Prioriteit $($it.prio) = waarde $($it.sc.value) x urgentie $($it.sc.urgency) / inspanning $($it.sc.effort)^2 (klik om te wijzigen)"
+    } else {
+      $sb.Background = $off; $st.Foreground = & $brush '#7d8794'; $st.Text = [string][char]0x2013
+      $sb.ToolTip = 'Nog niet gescoord: klik om waarde, urgentie en inspanning in te vullen'
+    }
+    $sb.Child = $st; $sb.Tag = $it
+    $sb.Add_MouseLeftButtonUp({ param($s, $e) $e.Handled = $true; Show-ScoreDialog $s.Tag })
+    [Windows.Controls.Grid]::SetColumn($sp, 1); [Windows.Controls.Grid]::SetColumn($sb, 2); [Windows.Controls.Grid]::SetColumn($bp, 3); [Windows.Controls.Grid]::SetColumn($btn, 4)
+    $g.Children.Add($dot) | Out-Null; $g.Children.Add($sp) | Out-Null; $g.Children.Add($sb) | Out-Null; $g.Children.Add($bp) | Out-Null; $g.Children.Add($btn) | Out-Null
     $row.Child = $g; $row.Tag = $it
     $row.Add_MouseEnter({ param($s, $e) $s.Background = $rowHover }); $row.Add_MouseLeave({ param($s, $e) $s.Background = $rowBg })
     $row.Add_MouseLeftButtonUp({ param($s, $e) if ($s.Tag.hwnd) { Focus-Window $s.Tag.hwnd } })

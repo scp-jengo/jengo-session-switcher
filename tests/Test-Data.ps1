@@ -90,4 +90,19 @@ Assert ((Get-Top3).note -like '*oud*') 'Get-Top3: stale file is flagged'
 'not json' | Set-Content $t3; Assert ((Get-Top3).note -like 'Top 3 niet te lezen*') 'Get-Top3: broken file gives a note, no throw'
 Remove-Item $t3 -ErrorAction SilentlyContinue; Remove-Item Env:TOP3_JSON -ErrorAction SilentlyContinue
 
+# --- sessie-scores (waarde x urgentie / inspanning^2)
+$env:SESSION_SCORES_JSON = Join-Path ([IO.Path]::GetTempPath()) ("scores-test-" + [guid]::NewGuid().ToString('N') + '.json')
+Assert ((Get-PriorityScore 8 5 2) -eq 10) 'priority 8*5/2^2 = 10'
+Assert ((Get-PriorityScore 8 5 $null) -eq 0) 'priority is 0 when effort missing'
+Assert ((Get-PriorityScore $null 5 2) -eq 0) 'priority is 0 when value missing'
+Assert ((Get-SessionScores).Count -eq 0) 'no scores file = empty'
+Set-SessionScore 'sid-1' 13 8 3
+Set-SessionScore 'sid-2' 1 1 21
+$sc = Get-SessionScores
+Assert ($sc.Count -eq 2 -and $sc['sid-1'].value -eq 13 -and $sc['sid-1'].effort -eq 3) 'scores round-trip'
+Assert ((Get-PriorityScore $sc['sid-1'].value $sc['sid-1'].urgency $sc['sid-1'].effort) -eq 11.56) 'priority from stored scores'
+Set-SessionScore 'sid-1' $null $null $null
+Assert ((Get-SessionScores).Count -eq 1 -and -not (Get-SessionScores)['sid-1']) 'clearing removes the entry'
+Remove-Item $env:SESSION_SCORES_JSON -ErrorAction SilentlyContinue; $env:SESSION_SCORES_JSON = $null
+
 if ($fail) { Write-Host "$fail test(s) failed"; exit 1 } else { Write-Host 'all passed' }
