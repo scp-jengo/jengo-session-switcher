@@ -17,7 +17,7 @@ The A/W/M detection looks for the Jengo-specific tools named above; adapt the pa
 
 ## Install (MSI)
 
-Download `JengoSessions-1.0.0.msi` from the [latest release](https://github.com/scp-jengo/jengo-session-switcher/releases/latest) and run it. It installs per user (no admin needed) and adds a **Jengo Sessions** shortcut to the Start menu. Rebuild with `installer\build-msi.ps1 -Version x.y.z` (needs the WiX 5 dotnet tool).
+Download the newest MSI from <https://github.com/scp-jengo/jengo-session-switcher/releases/latest/download/JengoSessions.msi> (always the latest version, rebuilt automatically on every change to master; all versions are on the [releases page](https://github.com/scp-jengo/jengo-session-switcher/releases)) and run it. It installs per user (no admin needed) and adds a **Jengo Sessions** shortcut to the Start menu. Rebuild with `installer\build-msi.ps1 -Version x.y.z` (needs the WiX 5 dotnet tool).
 
 ## Tabs
 
