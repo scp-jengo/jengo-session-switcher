@@ -105,7 +105,7 @@ $dataFns = {
 
   # Constante Top 3 (jw-8821): ~/.jengo-board/top3.json, geschreven door jengo-agent-board client/top3.py (job: elk uur en bij wijziging).
   function Get-Top3 {
-    $p = $(if ($env:TOP3_JSON) { $env:TOP3_JSON } else { Join-Path $env:USERPROFILE '.jengo-board	op3.json' })
+    $p = $(if ($env:TOP3_JSON) { $env:TOP3_JSON } else { Join-Path $env:USERPROFILE '.jengo-board\top3.json' })
     if (-not (Test-Path $p)) { return @{ items = @(); note = 'Nog geen Top 3 (jengo-agent-board client/top3.py run).'; sig = '' } }
     try { $j = Get-Content $p -Raw -Encoding UTF8 | ConvertFrom-Json } catch { return @{ items = @(); note = "Top 3 niet te lezen: $($_.Exception.Message)"; sig = '' } }
     $age = [DateTime]::UtcNow - ([DateTime]$j.generated).ToUniversalTime()
