@@ -26,7 +26,19 @@ Download `JengoSessions-1.0.0.msi` from the [latest release](https://github.com/
 - **Verslagen**: the session reports (topic `reports`) of the agent board, newest first, click to open; refreshed every 30 s. Needs the board config (`~/.jengo-board/config.json`, with `admin_key`). Format: `client/report.py` in jengo-agent-board.
 - Each tab has a reserved, hidden "Top 3" panel (`$tabs['<name>'].top3`) for the top 3 view that comes later.
 
+## WhatsApp Monitor
+
+Button **WhatsApp Monitor** in the window header. Pick one or more contacts, type what should happen, then **Nu checken** or **Periodiek checken** (every N minutes, at least 2). Several jobs can run side by side.
+
+- First use: **WhatsApp koppelen** and scan the QR code. The monitor has its own browser profile and shows up on your phone as an extra linked device. **Contacten verversen** fills the list.
+- Needs Python with `playwright`, Chrome, and the `claude` CLI.
+- By default a Claude run **without any tools** summarises new incoming messages and prepares a draft reply. With the checkbox on, a visible Jengo session carries out the instruction and asks for permission according to your Claude settings. Nothing is ever sent to WhatsApp.
+- Reading marks messages as read. Polling runs while the sessions window is open.
+- A job stops after 3 failed checks in a row. State and results (they contain chat text) stay in `~/.jengo-wa-monitor`.
+
 ## Tests
+
+    python -m unittest discover -s tests
 
     powershell -NoProfile -ExecutionPolicy Bypass -File tests\Test-Data.ps1
 
