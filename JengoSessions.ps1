@@ -105,7 +105,7 @@ $dataFns = {
 
   # Constante Top 3 (jw-8821): ~/.jengo-board/top3.json, geschreven door jengo-agent-board client/top3.py (job: elk uur en bij wijziging).
   function Get-Top3 {
-    $p = $(if ($env:TOP3_JSON) { $env:TOP3_JSON } else { Join-Path $env:USERPROFILE '.jengo-board	op3.json' })
+    $p = $(if ($env:TOP3_JSON) { $env:TOP3_JSON } else { Join-Path $env:USERPROFILE '.jengo-board\top3.json' })
     if (-not (Test-Path $p)) { return @{ items = @(); note = 'Nog geen Top 3 (jengo-agent-board client/top3.py run).'; sig = '' } }
     try { $j = Get-Content $p -Raw -Encoding UTF8 | ConvertFrom-Json } catch { return @{ items = @(); note = "Top 3 niet te lezen: $($_.Exception.Message)"; sig = '' } }
     $age = [DateTime]::UtcNow - ([DateTime]$j.generated).ToUniversalTime()
@@ -258,7 +258,11 @@ $head = New-Object Windows.Controls.DockPanel; $head.Margin = '12,10,12,6'
 $hTitle = New-Object Windows.Controls.TextBlock; $hTitle.Text = 'Jengo sessies'; $hTitle.Foreground = $fg; $hTitle.FontSize = 16; $hTitle.FontWeight = 'SemiBold'
 $cnt = New-Object Windows.Controls.TextBlock; $cnt.Foreground = $dim; $cnt.HorizontalAlignment = 'Right'; $cnt.VerticalAlignment = 'Center'
 [Windows.Controls.DockPanel]::SetDock($cnt, 'Right')
-$head.Children.Add($cnt) | Out-Null; $head.Children.Add($hTitle) | Out-Null
+. (Join-Path $PSScriptRoot 'WhatsAppMonitor.ps1')
+$waBtn = New-Object Windows.Controls.Button; $waBtn.Content = 'WhatsApp Monitor'; $waBtn.Padding = '10,2,10,2'; $waBtn.Margin = '0,0,10,0'
+$waBtn.Add_Click({ Show-WaMonitor })
+[Windows.Controls.DockPanel]::SetDock($waBtn, 'Right')
+$head.Children.Add($cnt) | Out-Null; $head.Children.Add($waBtn) | Out-Null; $head.Children.Add($hTitle) | Out-Null
 $dock.Children.Add($head) | Out-Null
 
 # tabbalk
@@ -642,8 +646,9 @@ function Tick-Jobs {
   }
 }
 $timer = New-Object Windows.Threading.DispatcherTimer; $timer.Interval = [TimeSpan]::FromSeconds(2)
-$timer.Add_Tick({ Tick-Jobs })
+$timer.Add_Tick({ Tick-Jobs; if (([DateTime]::UtcNow - $script:waLast).TotalSeconds -ge 20) { $script:waLast = [DateTime]::UtcNow; Invoke-WaSchedule }; Update-WaView })
 $win.Add_Closed({ $timer.Stop(); foreach ($j in $jobs) { try { $j.rs.Close() } catch {} } })
+$script:waLast = [DateTime]::MinValue
 Select-Tab 'Sessies'
 Tick-Jobs; $timer.Start()
 $win.ShowDialog() | Out-Null

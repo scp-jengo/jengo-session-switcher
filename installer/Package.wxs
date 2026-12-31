@@ -15,11 +15,23 @@
           <File Id="Ps1" Source="$(var.SrcDir)\JengoSessions.ps1" KeyPath="yes" />
           <File Id="Cmd" Source="$(var.SrcDir)\JengoSessions.cmd" />
           <File Id="Readme" Source="$(var.SrcDir)\README.md" />
+          <File Id="WaUi" Source="$(var.SrcDir)\WhatsAppMonitor.ps1" />
           <RemoveFolder Id="RmInstall" On="uninstall" />
           <RegistryValue Root="HKCU" Key="Software\Jengo\JengoSessions" Name="installed" Type="integer" Value="1" />
         </Component>
       </Directory>
     </StandardDirectory>
+
+    <DirectoryRef Id="INSTALLFOLDER">
+      <Directory Id="WaDir" Name="whatsapp">
+        <Component Id="WaFiles" Guid="4c2b7f19-8a6e-4d03-9f51-7b0e2a9c6d38">
+          <File Id="WaMonitorPy" Source="$(var.SrcDir)\whatsapp\wa_monitor.py" />
+          <File Id="WaWebPy" Source="$(var.SrcDir)\whatsapp\wa_web.py" />
+          <RemoveFolder Id="RmWa" On="uninstall" />
+          <RegistryValue Root="HKCU" Key="Software\Jengo\JengoSessions" Name="whatsapp" Type="integer" Value="1" KeyPath="yes" />
+        </Component>
+      </Directory>
+    </DirectoryRef>
 
     <StandardDirectory Id="ProgramMenuFolder">
       <Component Id="StartMenuShortcut" Guid="e81b5a2c-94f3-4d06-b7c8-1a0d3f5e9b22">
@@ -34,6 +46,7 @@
 
     <Feature Id="Main" Title="Jengo Sessions" Level="1">
       <ComponentRef Id="AppFiles" />
+      <ComponentRef Id="WaFiles" />
       <ComponentRef Id="StartMenuShortcut" />
     </Feature>
   </Package>
